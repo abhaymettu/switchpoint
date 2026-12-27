@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "switchpoint"
+version = "0.1.0"
+description = "Find and replay precision repairs for PyTorch decisions"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Abhay Mettu" }]
+requires-python = ">=3.10"
+dependencies = ["torch>=2.4"]
+
+[project.urls]
+Homepage = "https://github.com/abhaymettu/switchpoint"
+Repository = "https://github.com/abhaymettu/switchpoint"
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "src", "examples"]
+testpaths = ["tests", "workloads", "benchmarks"]

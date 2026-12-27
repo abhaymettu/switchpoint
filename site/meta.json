@@ -1,0 +1,37 @@
+{
+  "kind": "project",
+  "slug": "switchpoint",
+  "title": "Switchpoint",
+  "gist": "When mixed precision flips a model's decision, promoting the final layer can change nothing because the rounding happened earlier. Switchpoint searches PyTorch graphs inside native autocast for a small internal full-precision patch that recovers every changed decision while keeping original agreements intact, and measures when that search pays back.",
+  "summary": "Finds which PyTorch operations to run in FP32 inside autocast when mixed precision changes a discrete decision, and exports a standalone reproducer.",
+  "repo": "https://github.com/abhaymettu/switchpoint",
+  "hero_image": {
+    "light": "docs/hero.svg",
+    "alt": "Disagreements with FP32 before and after static repair. NVIDIA L4 routing 594 to 0 of 16,384 rows, recall 3 to 0 of 96 rows, CPU MobileNetV3 27 to 3 of 512 rows."
+  },
+  "headline_numbers": [
+    {
+      "label": "unseen retrieval flips recovered with 12.89% row replay",
+      "value": "247/247",
+      "command": "OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -c \"import ast, subprocess, sys; out = subprocess.check_output([sys.executable, '-m', 'benchmarks.conditioning_study'], text=True); row = ast.literal_eval(next(l.split(' ', 1)[1] for l in out.splitlines() if l.startswith('unseen '))); assert row['SP-cond errors'] == 0 and round(100 * row['SP-cond replay'] / row['rows'], 2) == 12.89; print(f\\\"{row['flips'] - row['SP-cond errors']}/{row['flips']}\\\")\""
+    },
+    {
+      "label": "offline CPU tests passing without downloads or GPU",
+      "value": "195/195",
+      "command": "OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -c \"import re, subprocess, sys; out = subprocess.check_output([sys.executable, '-m', 'pytest', '-q'], text=True); m = re.search(r'(\\d+) passed', out); assert m and 'failed' not in out and 'skipped' not in out; n = m.group(1); print(f'{n}/{n}')\""
+    },
+    {
+      "label": "batches for earlier TF32-only G2 payback calculator check",
+      "value": "44",
+      "command": "python -m benchmarks.payback_study crossing 0.439979024 26.9745255 16.918051"
+    }
+  ],
+  "site": {
+    "eyebrow": "PyTorch precision repair · L4 and CPU benchmarks · MIT",
+    "field": "ml",
+    "group": "ml",
+    "home": "reports",
+    "blurb": "When mixed precision flips a PyTorch decision, promoting the final layer can change nothing. Switchpoint searches inside native autocast for a small internal FP32 patch that preserves control rows and exports a standalone reproducer. On two synthetic L4 workloads, promoting under 1% of matrix FLOPs recovered every flip.",
+    "card": "Promoting under 1% of matrix FLOPs recovered every BF16 flip on two synthetic L4 models."
+  }
+}
