@@ -21,7 +21,7 @@ Compare FP16, BF16 and TF32 with strict FP32 at your deployment batch size. On [
 
 If you [know the sensitive operation](docs/BENCHMARKS.md#known-operations), disable autocast around it and pass its floating inputs in FP32. Use Switchpoint when you need to find that operation and can reuse the plan.
 
-Here’s how often the output differed from strict FP32 on the two synthetic L4 batches.
+The routing task picks an expert. The [recall task](workloads/gpu_scale.py#L142-L182) uses attention to retrieve a value by matching a query to stored keys. The table counts disagreements with strict FP32 on one synthetic L4 batch per task.
 
 | Precision | Routing | Recall |
 |---|---:|---:|
@@ -44,6 +44,21 @@ On [ViT-B/16 at batch 64](docs/BENCHMARKS.md#vit-b16-at-batch-64), TF32 on the L
 
 Give [`autocast_problem`](src/switchpoint/coverage.py) an FP32 model in eval mode, example inputs and a function that picks a class, route or token per row.
 
+Fit the plan outside [autocast](docs/USAGE.md#native-autocast). Use a batch where both precisions agree as `control` and reserve `fresh` for testing.
+
+```python
+import torch
+import switchpoint as sp
+
+p = sp.autocast_problem(
+    model, batch, decide,
+    controls=[control],
+)
+plan = p.solve()
+with torch.no_grad(), p.amp():
+    ids = decide(plan(fresh))
+```
+
 Switchpoint checks the PyTorch FX trace against eager execution in both precisions on each batch. If tracing fails or the observations disagree, it can use the original eager model.
 
 The [FX pass](src/switchpoint/autocast.py) taps the scores feeding rankings and comparisons to prioritize upstream operations. Repeated calls to one module share a precision setting. The resulting plan disables autocast locally at the selected operations and inherits your autocast settings everywhere else.
@@ -65,7 +80,7 @@ The search rechecks **every calibration and control row** for each candidate. It
 
 A static plan runs the selected operations in FP32 for every row. The experimental [conditioning gate](src/switchpoint/conditioning.py) reruns selected rows in FP32 from their original inputs. When a projection nearly cancels out, normalization can amplify small errors. The gate widens the range of score gaps that trigger replay.
 
-On [20,485 fresh synthetic retrieval queries](docs/BENCHMARKS.md#retrieval-under-shift) on CPU, the gate replayed 12.89% of rows. The independent [R4 guard](benchmarks/r4/repair.py) checks router and reranking margins and projection norms. It replayed 22.52%. Both recovered all 247 BF16 flips.
+On [20,485 fresh synthetic retrieval queries](docs/BENCHMARKS.md#retrieval-under-shift) on CPU, the gate replayed 12.89% of rows. A [separate guard](benchmarks/r4/repair.py) that checks router and reranking margins and projection norms replayed 22.52%. Both recovered all 247 BF16 flips.
 
 Replay counts exclude monitoring cost. Replay requires independent rows. Even then, changing batch size can change which kernels run.
 
@@ -100,22 +115,7 @@ python -I repro.py
 Expect `reference, autocast, repaired [1] [0] [1]` and a line starting with `verified ('@linear',) rows kept/total (1, 2)`.
 
 <details>
-<summary>Your model and the CPU tests</summary>
-
-Start with [native autocast](docs/USAGE.md#native-autocast). Fit outside autocast. Supply known agreements as controls and keep fresh inputs out of the search.
-
-```python
-import torch
-import switchpoint as sp
-
-p = sp.autocast_problem(
-    model, batch, decide,
-    controls=[control],
-)
-plan = p.solve()
-with torch.no_grad(), p.amp():
-    ids = decide(plan(fresh))
-```
+<summary>Run the CPU tests</summary>
 
 For the offline suite, follow [AGENTS.md](AGENTS.md) or run
 
@@ -132,7 +132,7 @@ Expect 195 tests to pass without model downloads or a GPU.
 
 ## Measurement limits
 
-The [routing and recall timings](docs/BENCHMARKS.md) come from one repeated synthetic batch per model on one GPU. The follow-up runner is outside this checkout. None of the four pretrained models showed a repair that paid back its search cost.
+The [routing and recall timings](docs/BENCHMARKS.md) come from one repeated synthetic batch per model on one GPU. The script used to time the L4 follow-up isn’t included in this repository. None of the four pretrained models showed a repair that paid back its search cost.
 
 ## License
 
