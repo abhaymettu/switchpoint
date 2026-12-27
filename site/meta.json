@@ -7,7 +7,7 @@
   "repo": "https://github.com/abhaymettu/switchpoint",
   "hero_image": {
     "light": "docs/hero.svg",
-    "alt": "Disagreements with FP32 before and after static repair. NVIDIA L4 routing 594 to 0 of 16,384 rows, recall 3 to 0 of 96 rows, CPU MobileNetV3 27 to 3 of 512 rows."
+    "alt": "Of 16,384 synthetic tokens on one NVIDIA L4, 594 had a different output decision in BF16 than in strict FP32. An FP32 head left 594 disagreements. An FP32 projection and router before expert selection (0.780% of matrix FLOPs) left 0."
   },
   "headline_numbers": [
     {

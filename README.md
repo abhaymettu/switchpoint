@@ -1,36 +1,88 @@
 # Switchpoint
 
-**Find which PyTorch operations to run in FP32 when mixed precision changes a decision.**
+Once a router picks a different expert, a more precise final layer is too late. Switchpoint finds which PyTorch operations need FP32 when mixed precision changes a decision.
 
-[Quickstart](#quickstart) · [API examples](docs/USAGE.md) · [Benchmarks](docs/BENCHMARKS.md) · [License](#license)
+In this [synthetic translator](workloads/gpu_scale.py#L60-L90), each expert uses a different dictionary. The final layer only sees the chosen expert’s output. BF16 changed **594 decisions**. Running the final layer in FP32 still left **594**.
 
 <p>
   <picture>
     <source media="(max-width: 767px)" srcset="docs/hero-small.svg">
-    <img src="docs/hero.svg" alt="Disagreements with FP32 before and after static repair. NVIDIA L4 routing 594 to 0, recall 3 to 0. CPU MobileNetV3 27 to 3.">
+    <img src="docs/hero.svg" alt="Of 16,384 synthetic tokens on one NVIDIA L4, 594 had a different output decision in BF16 than in strict FP32. An FP32 head left 594 disagreements. An FP32 projection and router before expert selection (0.780% of matrix FLOPs) left 0.">
   </picture>
 </p>
 
-On two synthetic L4 workloads, promoting less than 1% of matrix FLOPs recovered every observed flip. On held-out CPU images, MobileNetV3 disagreements fell from 27 to 3, though label errors rose from 118 to 119.
+In nine forward passes, Switchpoint found the two operations to run in FP32. The projection and router accounted for **0.780% of matrix FLOPs** and restored all 594 decisions.
 
-## How it works
+On [one NVIDIA L4](docs/BENCHMARKS.md#fp16-and-full-row-replay), median latency for 16,384 tokens was **10.59 ms** after repair, 10.43 ms in BF16 and 36.30 ms in strict FP32 after warmup.
 
-**Compare decisions.** Give Switchpoint an FP32 model, example inputs and a function that picks a class, route or token. It compares the result with native PyTorch autocast.
+## When to stick with FP16
 
-**Keep the controls.** The search tries FP32 operations inside autocast and rechecks every supplied row, because adding precision can break an earlier agreement. Check any returned plan again on unseen inputs.
+Compare FP16, BF16 and TF32 with strict FP32 at your deployment batch size. On [14 smaller L4 batch groups](docs/BENCHMARKS.md#smaller-batches), full FP32 beat static repair and both replay modes even with free search.
 
-**Keep the failing input.** Export a standalone PyTorch reproducer. In the example below it shrinks two rows down to the one that flipped.
+If you [know the sensitive operation](docs/BENCHMARKS.md#known-operations), disable autocast around it and pass its floating inputs in FP32. Use Switchpoint when you need to find that operation and can reuse the plan.
+
+Here’s how often the output differed from strict FP32 on the two synthetic L4 batches.
+
+| Precision | Routing | Recall |
+|---|---:|---:|
+| BF16 | 594 / 16,384 | 3 / 96 |
+| FP16 | 45 / 16,384 | 0 / 96 |
+| TF32 | 14 / 16,384 | 0 / 96 |
+| Switchpoint | 0 / 16,384 | 0 / 96 |
+
+On routing, search took 102 ms and [paid for itself](docs/BENCHMARKS.md#payback-by-alternative) in four batches against strict FP32. Five batches covered the observed timing variation.
+
+On recall, stock FP16 already matched every decision. Promoting just the query-key score product saved about 1 ms per batch. Recovering the 410 ms search took 413 batches in one timing order and 432 in reverse.
+
+### Do you want the same answer or fewer mistakes?
+
+On 512 held-out [MobileNetV3 Small](docs/BENCHMARKS.md#cpu-results) images on CPU, promoting four convolutions cut disagreements with FP32 from **27 to 3**. Label errors rose from **118 to 119**.
+
+On [ViT-B/16 at batch 64](docs/BENCHMARKS.md#vit-b16-at-batch-64), TF32 on the L4 matched all 3,840 FP32 decisions across both splits. BF16 changed three of 1,920 held-out predictions. All three became correct. [DistilBERT](docs/BENCHMARKS.md#pretrained-models) had zero BF16 flips on 256 held-out rows on both CPU and L4.
+
+## Searching inside autocast
+
+Give [`autocast_problem`](src/switchpoint/coverage.py) an FP32 model in eval mode, example inputs and a function that picks a class, route or token per row.
+
+Switchpoint checks the PyTorch FX trace against eager execution in both precisions on each batch. If tracing fails or the observations disagree, it can use the original eager model.
+
+The [FX pass](src/switchpoint/autocast.py) taps the scores feeding rankings and comparisons to prioritize upstream operations. Repeated calls to one module share a precision setting. The resulting plan disables autocast locally at the selected operations and inherits your autocast settings everywhere else.
+
+### More precision can undo a fix
+
+In this [explicit-cast example](examples/counterexample.py), the first promotion fixes the failing case but breaks a control. The second undoes the fix. Only the third gets all three cases right.
+
+| FP32 ops | Case | Broken controls |
+|---:|---|---:|
+| 0 | Wrong | 0 |
+| 1 | Fixed | 1 |
+| 2 | Wrong | 1 |
+| 3 | Fixed | 0 |
+
+The search rechecks **every calibration and control row** for each candidate. It can miss a working subset. Test any plan it finds on held-out inputs.
+
+### A fixed plan or a second pass?
+
+A static plan runs the selected operations in FP32 for every row. The experimental [conditioning gate](src/switchpoint/conditioning.py) reruns selected rows in FP32 from their original inputs. When a projection nearly cancels out, normalization can amplify small errors. The gate widens the range of score gaps that trigger replay.
+
+On [20,485 fresh synthetic retrieval queries](docs/BENCHMARKS.md#retrieval-under-shift) on CPU, the gate replayed 12.89% of rows. The independent [R4 guard](benchmarks/r4/repair.py) checks router and reranking margins and projection norms. It replayed 22.52%. Both recovered all 247 BF16 flips.
+
+Replay counts exclude monitoring cost. Replay requires independent rows. Even then, changing batch size can change which kernels run.
+
+### A bug report that runs without the model code
+
+The [exporter](src/switchpoint/repro.py) tries to isolate a single row that preserves the FP32, autocast and repaired decisions. It lowers the run to ATen operations and verifies the result. The script needs only PyTorch on the original backend.
 
 ## Quickstart
 
-From the checkout with Python 3.10+ and a CPU build of PyTorch that supports BF16 autocast, run the [two-row example](examples/quickstart.py) in a directory without an existing `repro.py`. The script writes `repro.py` with embedded inputs and model weights, refuses to overwrite an existing file, and runs quietly if optional `numpy` is installed alongside `pip install -e .`.
+The [CPU example](examples/quickstart.py) scores the first row at `1.000` and `1.001`. BF16 rounds both to `1.000`, so argmax takes class 0 instead of class 1. Running just `@linear` in FP32 restores class 1 and leaves the second row alone.
+
+Use Python 3.10+ and a PyTorch build that supports BF16 autocast on CPU. From a fresh checkout, run
 
 ```sh
 pip install -e .
 python examples/quickstart.py
 ```
-
-The first row scores 1 and 1.001. BF16 rounds them to a tie. The second row has a clear winner.
 
 ```text
 FP32 [1, 0]
@@ -39,58 +91,48 @@ Fixed [1, 0]
 Promoted ('@linear',)
 ```
 
-Run `python -I repro.py` to verify the flip with PyTorch alone. Review `repro.py` before sharing because it embeds inputs and model weights.
+The example saves just the row that flipped in `repro.py` and refuses to overwrite an existing file. Review the script before sharing it because it embeds inputs and weights.
 
-## What we measured
+```sh
+python -I repro.py
+```
 
-### When a repair pays back
+Expect `reference, autocast, repaired [1] [0] [1]` and a line starting with `verified ('@linear',) rows kept/total (1, 2)`.
 
-**Try stock precision first.** Check decisions and task errors at your deployment batch size. When the sensitive operation is unknown, weigh discovery time against the per-request saving. A [follow-up L4 comparison](docs/BENCHMARKS.md#fp16-and-full-row-replay) added stock FP16 and full-row replay (R3); its runner is outside this distribution.
+<details>
+<summary>Your model and the CPU tests</summary>
 
-- **G1 routing.** Static repair paid back against strict FP32 in **4 batches** in both timing orders; budget **5** given the small margin. Stock FP16 still disagreed with FP32 on 45 rows.
-- **G2 recall.** Start with stock FP16, which matched every measured FP32 decision. Search took **413 / 432 batches** to pay back against stock FP16 (primary / reverse), up from **44 / 45** against TF32 in the earlier TF32-only study. Across the [three G2 comparisons](docs/BENCHMARKS.md#payback-by-alternative), payback spans **413–514 batches**, and the winner near batch 500 depends on timing.
+Start with [native autocast](docs/USAGE.md#native-autocast). Fit outside autocast. Supply known agreements as controls and keep fresh inputs out of the search.
 
-The [earlier L4 study](docs/BENCHMARKS.md#one-nvidia-l4) omitted stock FP16 and full-row replay; there, search paid back in **10 / 10 batches** on G1 against strict FP32 and **44 / 45** on G2 against TF32. Each study timed one synthetic batch per model on one GPU, so recheck on fresh inputs. If you already know which operation to promote, [try it directly](docs/BENCHMARKS.md#known-operations).
+```python
+import torch
+import switchpoint as sp
 
-None of the four pretrained models showed finite payback, and repair slowed all four smaller workloads (radio, retrieval, sequence and braking) plus the blind retrieval test even before counting search time.
+p = sp.autocast_problem(
+    model, batch, decide,
+    controls=[control],
+)
+plan = p.solve()
+with torch.no_grad(), p.amp():
+    ids = decide(plan(fresh))
+```
 
-**When to skip search.** On the preselected ViT-B/16 at batch 64 on an L4, BF16 ran 2.820× as fast as strict FP32 and 1.365× as fast as TF32 on development images.
+For the offline suite, follow [AGENTS.md](AGENTS.md) or run
 
-BF16 changed three of 1,920 held-out predictions. All three became correct, with zero losses. TF32 matched 3,840/3,840 FP32 decisions across both splits, so the [study stopped before discovery](docs/BENCHMARKS.md#vit-b16-at-batch-64).
+```sh
+pip install -e '.[test]' numpy
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+pytest -q
+```
 
-### Two synthetic workloads
+Expect 195 tests to pass without model downloads or a GPU.
 
-These [earlier L4 speedups](docs/BENCHMARKS.md#l4-scale) compare automatic static repair with strict FP32 (B1) and TF32. The final column counts the fraction of matrix FLOPs promoted to FP32.
+</details>
 
-| Test | vs B1 | vs TF32 | FP32 |
-|---|---:|---:|---:|
-| G1 | 3.504× | 1.542× | 0.780% |
-| G2 | 3.785× | 1.594× | 0.0013% |
+## Measurement limits
 
-G1 needed the projection and router. G2 needed one attention score product. Runtime gating lost to static promotion on both. On all 14 smaller batch groups, both replay modes also lost to whole-model FP32.
-
-### Pretrained models at batch 16
-
-Strict FP32 was faster than BF16 on all three models on the L4. The table counts BF16 decisions that differed from FP32 on the same preselected held-out rows.
-
-| Model | Rows | CPU | L4 |
-|---|---:|---:|---:|
-| MobileNetV3 Small | 512 | 27 | 26 |
-| DistilBERT | 256 | 0 | 0 |
-| DistilGPT2 | 128 | 9 | 11 |
-
-The CPU image repair recovered 24 decisions but gave up eight beneficial changes. Plain BF16 made 118 label errors, the repair 119. DistilBERT needed no repair. The original CPU DistilGPT2 search timed out.
-
-### When the inputs change
-
-On 20,485 unseen CPU retrieval queries, the experimental conditioning gate (SP-cond) and an independently written retrieval guard (R4) recovered all 247 flips. The gate can still miss rounding in later scores.
-
-| Replay rate | SP-cond | R4 |
-|---|---:|---:|
-| Frozen study | 12.94% | 22.52% |
-| Current code | 12.89% | 22.52% |
-
-On a Gaussian shift, the frozen gate missed three flips. The revised gate caught them on this sample. [Full results and reproduction commands](docs/BENCHMARKS.md) separate the earlier measurements from the rerun.
+The [routing and recall timings](docs/BENCHMARKS.md) come from one repeated synthetic batch per model on one GPU. The follow-up runner is outside this checkout. None of the four pretrained models showed a repair that paid back its search cost.
 
 ## License
 
